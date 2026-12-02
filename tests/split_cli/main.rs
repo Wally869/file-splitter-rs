@@ -4,4 +4,5 @@ mod headers;
 mod helpers;
 mod items;
 mod layout;
+mod moved;
 mod source_text;

@@ -4,12 +4,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex::Regex;
 
 use super::cluster::{self, Cluster};
-use super::names;
+use super::names::{self, SuperUses, is_path_sep};
 use super::parse::{ClassifiedFile, ImplContext, InlineModule, SplittableItem, indent_rows};
+use super::relocate::{self, ChildFile, RootMove};
 
 /// A file the split wrote, with its line count.
 pub struct Written {
@@ -91,32 +92,81 @@ fn layout(original_file: &Path) -> Result<(PathBuf, PathBuf, bool)> {
     Ok((module_dir, root_path, false))
 }
 
-/// The identifiers of every `.rs` file of the crate of `file`, except `file` itself and the
-/// `target` folders.
-fn crate_idents(file: &Path) -> HashSet<String> {
-    let mut found = HashSet::new();
+/// The `.rs` files of the crate of `file`, without the `target` and `.git` folders.
+fn crate_files(file: &Path) -> Vec<PathBuf> {
     let Some(dir) = crate_dir(file) else {
-        return found;
+        return Vec::new();
     };
-    let walker = walkdir::WalkDir::new(dir)
+    walkdir::WalkDir::new(dir)
         .into_iter()
-        .filter_entry(|entry| entry.file_name() != "target" && entry.file_name() != ".git");
-    for entry in walker.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "rs") || path == file {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(path) else {
-            continue;
-        };
-        if let Ok(tokens) = text.parse::<TokenStream>() {
-            names::idents(tokens, &mut found);
-        }
+        .filter_entry(|entry| entry.file_name() != "target" && entry.file_name() != ".git")
+        .flatten()
+        .map(|entry| entry.into_path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs") && path.is_file())
+        .collect()
+}
+
+/// The tokens of a `.rs` file, or `None` when it cannot be read or does not tokenize.
+fn file_tokens(path: &Path) -> Option<TokenStream> {
+    fs::read_to_string(path).ok()?.parse().ok()
+}
+
+/// The identifiers of `files`, except `file` itself.
+fn crate_idents(file: &Path, files: &[PathBuf]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for tokens in files
+        .iter()
+        .filter(|path| path.as_path() != file)
+        .filter_map(|path| file_tokens(path))
+    {
+        names::idents(tokens, &mut found);
     }
     found
 }
 
+/// The names the modules below the split root reach in it through `super` (see
+/// [`names::super_names`]): the files of its out-of-line modules (`child_files`) and every
+/// other file below `module_dir`, at their module depth, except the split file itself. A file
+/// in the module folder of a `#[cfg(test)]` child is test code.
+fn descendant_uses(
+    original_file: &Path,
+    module_dir: &Path,
+    child_files: &[ChildFile],
+    files: &[PathBuf],
+    uses: &mut SuperUses,
+) {
+    for child in child_files {
+        if let Some(tokens) = file_tokens(&child.path) {
+            names::super_names(tokens, 1, child.test, uses);
+        }
+    }
+    // The folder of a child's own modules: `x/` for `x.rs` and for `x/mod.rs`.
+    let module_folder = |child: &ChildFile| {
+        if child.path.ends_with("mod.rs") {
+            child.path.parent().map(Path::to_path_buf)
+        } else {
+            Some(child.path.with_extension(""))
+        }
+    };
+    let below = files.iter().filter(|path| {
+        path.starts_with(module_dir)
+            && path.as_path() != original_file
+            && !child_files.iter().any(|child| child.path == **path)
+    });
+    for path in below {
+        let mod_rs = path.file_name().is_some_and(|name| name == "mod.rs");
+        let depth = relocate::depth_below(path, module_dir).saturating_sub(usize::from(mod_rs));
+        let test = child_files.iter().any(|child| {
+            child.test && module_folder(child).is_some_and(|folder| path.starts_with(folder))
+        });
+        if let Some(tokens) = file_tokens(path) {
+            names::super_names(tokens, depth, test, uses);
+        }
+    }
+}
+
 /// Emit the split files. See [`layout`] for where they go; a moved source file is deleted.
+/// `inner_uses` are the names the inline modules of the source reach in it through `super`.
 pub fn emit(
     original_file: &Path,
     classified: &ClassifiedFile,
@@ -124,23 +174,40 @@ pub fn emit(
     clusters: &[Cluster],
     budget: usize,
     source_idents: &HashSet<String>,
+    inner_uses: SuperUses,
 ) -> Result<Emitted> {
     let (module_dir, root_path, keep_original) = layout(original_file)?;
+    let files = crate_files(original_file);
     let context = NameContext {
         source_idents,
-        crate_idents: crate_idents(original_file),
+        crate_idents: crate_idents(original_file, &files),
     };
+
+    let root_move = RootMove {
+        original: original_file,
+        module_dir: &module_dir,
+        mod_rs: keep_original || root_path.ends_with("main.rs"),
+    };
+    let mod_items: Vec<String> = classified
+        .mod_items
+        .iter()
+        .map(|item| item.source_text.clone())
+        .collect();
+    let modules = relocate::root_modules(&root_move, &mod_items, &files)?;
+    let mut outside = inner_uses;
+    descendant_uses(
+        original_file,
+        &module_dir,
+        &modules.child_files,
+        &files,
+        &mut outside,
+    );
 
     let mut head = Vec::new();
     if !classified.preamble.trim().is_empty() {
         head.push(classified.preamble.trim_end().to_string());
     }
-    head.extend(
-        classified
-            .mod_items
-            .iter()
-            .map(|item| item.source_text.clone()),
-    );
+    head.extend(modules.mod_items);
     head.extend(kept.iter().map(|item| item.source_text.clone()));
 
     let mut tail = Vec::new();
@@ -163,6 +230,7 @@ pub fn emit(
         &tail,
         &context,
         None,
+        &outside,
         &mut planned,
     )?;
     let outer_head = head.join("\n\n");
@@ -184,6 +252,18 @@ pub fn emit(
             &outer_head,
             &mut planned,
         )?;
+        // `<name>.rs` beside `<name>/mod.rs` makes the module ambiguous.
+        let sibling = module_dir.join(format!("{}.rs", inline_mod.name));
+        if sibling.exists() && sibling != original_file {
+            anyhow::bail!(
+                "{} already exists beside the module folder of inline module `{}`; nothing was written",
+                sibling.display(),
+                inline_mod.name
+            );
+        }
+    }
+    for moved in &modules.moved {
+        planned.push((moved.to.clone(), moved.content.clone()));
     }
 
     for (path, _) in &planned {
@@ -192,8 +272,21 @@ pub fn emit(
         }
     }
 
-    let mut files = Vec::new();
+    // Every planned text comes from the folder of the split file: its include paths follow
+    // it to the folder it goes to.
+    let source_dir = original_file
+        .parent()
+        .context("File has no parent directory")?;
+    let mut relocated = Vec::new();
     for (path, content) in planned {
+        let dir = path.parent().context("A planned file has no parent directory")?;
+        let content = relocate::include_paths(&content, relocate::depth_below(dir, source_dir))
+            .with_context(|| format!("Failed to fix the include paths of {}", path.display()))?;
+        relocated.push((path, content));
+    }
+
+    let mut files = Vec::new();
+    for (path, content) in relocated {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)
                 .with_context(|| format!("Failed to create directory {}", dir.display()))?;
@@ -209,6 +302,10 @@ pub fn emit(
     if !keep_original {
         fs::remove_file(original_file)
             .with_context(|| format!("Failed to delete {}", original_file.display()))?;
+    }
+    for moved in &modules.moved {
+        fs::remove_file(&moved.from)
+            .with_context(|| format!("Failed to delete {}", moved.from.display()))?;
     }
 
     Ok(Emitted {
@@ -257,6 +354,7 @@ fn plan_inline_module(
         &tail,
         context,
         Some(outer_head),
+        &SuperUses::default(),
         planned,
     )?;
 
@@ -273,7 +371,8 @@ fn plan_inline_module(
 }
 
 /// Plan a module root and its parts, and return the part names. The root is `head`, the
-/// part declarations with the imports of moved free functions, then `tail`.
+/// part declarations with the imports of moved free functions, then `tail`. `outside` are
+/// the names the modules below the root reach in it through `super`.
 fn plan_module(
     dir: &Path,
     root_path: PathBuf,
@@ -282,12 +381,20 @@ fn plan_module(
     tail: &[String],
     context: &NameContext,
     outer_head: Option<&str>,
+    outside: &SuperUses,
     planned: &mut Vec<(PathBuf, String)>,
 ) -> Result<Vec<String>> {
     let bodies: Vec<String> = clusters.iter().map(render_part).collect::<Result<_>>()?;
     let names = names::part_names(clusters, dir, context.source_idents);
     let head_text = head.join("\n\n");
-    let imports = part_imports(&head_text, clusters, &bodies, &names, &context.crate_idents);
+    let imports = part_imports(
+        &head_text,
+        clusters,
+        &bodies,
+        &names,
+        &context.crate_idents,
+        outside,
+    );
 
     // What `use super::*;` brings into a part: the root's own text with its new imports,
     // and for an inline module the text of the module around it (its `use super::*;`).
@@ -299,7 +406,10 @@ fn plan_module(
     }
     let parts: Vec<String> = bodies
         .into_iter()
-        .map(|body| format!("{}{body}", super_glob(&body, &own_text, &parent_text)))
+        .map(|body| {
+            let glob = super_glob(&body, &own_text, &parent_text, &names);
+            format!("{glob}{body}")
+        })
         .collect();
 
     let mut lines = Vec::new();
@@ -332,7 +442,7 @@ fn plan_module(
 }
 
 /// Names a part never gets from its parent: keywords, primitive types, the roots of the
-/// standard library and the names of the standard prelude.
+/// standard library, the names of the standard prelude and the standard macros.
 const NOT_FROM_PARENT: &[&str] = &[
     "self", "Self", "super", "crate", "std", "core", "alloc", "bool", "char", "str", "u8",
     "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
@@ -343,7 +453,12 @@ const NOT_FROM_PARENT: &[&str] = &[
     "Unpin", "derive", "test", "cfg", "allow", "doc", "inline", "must_use", "let", "mut", "fn",
     "pub", "impl", "for", "in", "if", "else", "match", "return", "where", "as", "ref", "true",
     "false", "while", "loop", "break", "continue", "const", "static", "struct", "enum", "type",
-    "use", "mod", "trait", "unsafe", "move", "dyn", "async", "await",
+    "use", "mod", "trait", "unsafe", "move", "dyn", "async", "await", "include", "include_str",
+    "include_bytes", "concat", "env", "option_env", "format", "format_args", "vec", "print",
+    "println", "eprint", "eprintln", "write", "writeln", "panic", "assert", "assert_eq",
+    "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "matches", "todo",
+    "unimplemented", "unreachable", "stringify", "line", "file", "column", "module_path",
+    "compile_error", "dbg",
 ];
 
 /// The first line of a part:
@@ -352,7 +467,11 @@ const NOT_FROM_PARENT: &[&str] = &[
 ///   but may still need the parent: the parent has a glob import (its names are unknown),
 ///   or the part calls a method and the parent imports or declares a trait;
 /// - nothing in the other cases.
-fn super_glob(body: &str, own_text: &str, parent_text: &str) -> &'static str {
+///
+/// `part_mods` are the part modules of the parent: a part never reaches a sibling part by
+/// its module name (the parent imports what it needs), so a local variable of that name
+/// does not count.
+fn super_glob(body: &str, own_text: &str, parent_text: &str, part_mods: &[String]) -> &'static str {
     // Every identifier of the parent: a part may need any of them. Text that does not
     // tokenize keeps the line.
     let mut parent_names = HashSet::new();
@@ -362,8 +481,15 @@ fn super_glob(body: &str, own_text: &str, parent_text: &str) -> &'static str {
         return "use super::*;\n\n";
     };
     names::idents(tokens.clone(), &mut parent_names);
+    let mut values = HashSet::new();
+    names::value_declarations(tokens.clone(), &mut values);
+    for part in part_mods {
+        if !values.contains(part) {
+            parent_names.remove(part);
+        }
+    }
     names::module_clashes(tokens.clone(), &mut declared);
-    names::value_declarations(tokens.clone(), &mut declared);
+    declared.extend(values);
     // A `macro_rules!` macro reaches the parts by its place in the text, not by the glob.
     for name in names::macro_rules_names(tokens) {
         if !declared.contains(&name) {
@@ -442,14 +568,17 @@ fn used_names(text: &str, roots: bool) -> HashSet<String> {
 /// The root's `use` lines for moved free functions. A `pub` item keeps its visibility as a
 /// re-export. A `pub(crate)`, `pub(super)` or `pub(in ..)` item is re-exported only when
 /// another file of the crate names it; else it is handled as a private item. A private item
-/// is imported when the root or another part names it, so the other parts reach it through
-/// `use super::*;`. No import is written that nothing uses.
+/// is imported when the root, another part or a module below the root (`outside`, through
+/// `super`) names it, so they reach it through `use super::*;` or `super::`; the import is
+/// `#[cfg(test)]` when only test modules below the root name it. No import is written that
+/// nothing uses.
 fn part_imports(
     head_text: &str,
     clusters: &[Cluster],
     parts: &[String],
     names: &[String],
     crate_idents: &HashSet<String>,
+    outside: &SuperUses,
 ) -> Vec<String> {
     let head_names = used_names(head_text, false);
     let part_names: Vec<HashSet<String>> = parts.iter().map(|part| used_names(part, false)).collect();
@@ -467,24 +596,19 @@ fn part_imports(
                 continue;
             }
             let named_outside = head_names.contains(name)
+                || outside.always.contains(name)
                 || part_names
                     .iter()
                     .enumerate()
                     .any(|(j, used)| j != i && used.contains(name));
             if named_outside {
                 imports.push(format!("use {part}::{name};"));
+            } else if outside.test.contains(name) {
+                imports.push(format!("#[cfg(test)]\nuse {part}::{name};"));
             }
         }
     }
     imports
-}
-
-fn is_path_sep(trees: &[TokenTree], at: usize) -> bool {
-    matches!(
-        (trees.get(at), trees.get(at + 1)),
-        (Some(TokenTree::Punct(first)), Some(TokenTree::Punct(second)))
-            if first.as_char() == ':' && first.spacing() == Spacing::Joint && second.as_char() == ':'
-    )
 }
 
 fn is_super(trees: &[TokenTree], at: usize) -> bool {
@@ -516,7 +640,7 @@ const OUTPUT_CODE_MACROS: &[&str] = &[
 ];
 
 /// The group at `at` is the input of an `OUTPUT_CODE_MACROS` call: `quote!(..)`.
-fn is_output_code(trees: &[TokenTree], at: usize) -> bool {
+pub(super) fn is_output_code(trees: &[TokenTree], at: usize) -> bool {
     at >= 2
         && matches!(&trees[at - 1], TokenTree::Punct(bang) if bang.as_char() == '!')
         && matches!(&trees[at - 2], TokenTree::Ident(name)

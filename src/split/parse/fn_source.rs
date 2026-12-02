@@ -7,10 +7,17 @@ pub(super) fn moved_fn(
     impl_context: Option<ImplContext>,
 ) -> Result<SplittableItem> {
     let vis_fix = visibility_fix(&source, &parts)?;
+    // Written as rustfmt writes it: `pub(crate)`, `pub(in super::x)`.
     let root_vis = match parts.vis {
         Visibility::Inherited => String::new(),
         Visibility::Restricted(r) if r.path.is_ident("self") => String::new(),
-        vis => quote::quote!(#vis).to_string(),
+        Visibility::Restricted(r) => {
+            let path = &r.path;
+            let path = quote::quote!(#path).to_string().replace(' ', "");
+            let scope = if r.in_token.is_some() { "in " } else { "" };
+            format!("pub({scope}{path})")
+        }
+        Visibility::Public(_) => "pub".to_string(),
     };
     Ok(SplittableItem {
         name: parts.sig.ident.to_string(),

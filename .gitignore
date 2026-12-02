@@ -1,6 +1,8 @@
 /target
 /tests/fixtures/split_crate/target
 /tests/fixtures/split_crate/Cargo.lock
+/tests/fixtures/moved_crate/target
+/tests/fixtures/moved_crate/Cargo.lock
 .claude/
 temp/
 install.bat

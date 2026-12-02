@@ -60,13 +60,41 @@ pub fn mixed_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mixed.rs")
 }
 
-fn run_split(file: &Path) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_file_splitter_rs"))
+pub fn moved_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/moved_crate")
+}
+
+/// Copies `tests/fixtures/moved_crate` to a fresh scratch folder named after `case`, without
+/// splitting it.
+pub fn copy_moved(case: &str) -> TempDir {
+    let copy = scratch(case);
+    copy_dir(&moved_fixture(), copy.path());
+    copy
+}
+
+/// Copies `tests/fixtures/moved_crate` to a fresh scratch folder named after `case` and
+/// splits `src/sheet.rs` (it moves to `sheet/mod.rs`), `src/book/mod.rs` (a `mod.rs` whose
+/// folder already holds `access.rs`) and the test target `tests/runner.rs`.
+pub fn split_moved(case: &str) -> TempDir {
+    let copy = copy_moved(case);
+    for file in ["src/sheet.rs", "src/book/mod.rs", "tests/runner.rs"] {
+        run_split(&copy.path().join(file));
+    }
+    copy
+}
+
+/// Runs `split` on `file` with the fixture budget.
+pub fn split_output(file: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_file_splitter_rs"))
         .arg("split")
         .arg(file)
         .args(["--budget", FIXTURE_BUDGET])
         .output()
-        .expect("run file_splitter_rs split");
+        .expect("run file_splitter_rs split")
+}
+
+fn run_split(file: &Path) -> String {
+    let output = split_output(file);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
         output.status.success(),

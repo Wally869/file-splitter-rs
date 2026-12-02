@@ -2,9 +2,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 use super::cluster::Cluster;
+use super::parse::SplittableItem;
 
 /// Rust keywords (strict and reserved, all editions): a part may not take one as its name.
 const KEYWORDS: &[&str] = &[
@@ -15,6 +16,115 @@ const KEYWORDS: &[&str] = &[
     "typeof", "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield", "main",
     "lib", "tests",
 ];
+
+/// Words that name no topic (`rename_and_update` gives `and`): a part never takes one.
+const FILLER: &[&str] = &[
+    "and", "are", "but", "does", "has", "into", "its", "not", "onto", "per", "should", "test",
+    "the", "then", "via", "when", "with", "without",
+];
+
+/// `::` at `at`.
+pub fn is_path_sep(trees: &[TokenTree], at: usize) -> bool {
+    matches!(
+        (trees.get(at), trees.get(at + 1)),
+        (Some(TokenTree::Punct(first)), Some(TokenTree::Punct(second)))
+            if first.as_char() == ':' && first.spacing() == Spacing::Joint && second.as_char() == ':'
+    )
+}
+
+/// The names that modules below the split root reach in it through `super`, from code that
+/// is always compiled and from `#[cfg(test)]` code.
+#[derive(Default)]
+pub struct SuperUses {
+    pub always: HashSet<String>,
+    pub test: HashSet<String>,
+}
+
+/// The body of an attribute is exactly `cfg(test)`.
+pub fn is_cfg_test(body: &TokenStream) -> bool {
+    body.to_string().replace(' ', "") == "cfg(test)"
+}
+
+/// The inline module whose body is the group at `at` (`mod x { .. }`) has `#[cfg(test)]`.
+fn test_module(trees: &[TokenTree], at: usize) -> bool {
+    // Before the name and `mod`: the visibility, then the outer attributes.
+    let mut k = at.checked_sub(3);
+    if let Some(i) = k {
+        if matches!(&trees[i], TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis) {
+            k = i.checked_sub(1);
+        }
+    }
+    if let Some(i) = k {
+        if matches!(&trees[i], TokenTree::Ident(kw) if kw == "pub") {
+            k = i.checked_sub(1);
+        }
+    }
+    while let Some(i) = k {
+        let TokenTree::Group(attr) = &trees[i] else {
+            return false;
+        };
+        let pound = i >= 1 && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '#');
+        if attr.delimiter() != Delimiter::Bracket || !pound {
+            return false;
+        }
+        if is_cfg_test(&attr.stream()) {
+            return true;
+        }
+        k = i.checked_sub(2);
+    }
+    false
+}
+
+/// The names that `tokens`, a module `depth` levels below the split root, reaches in that
+/// root through `super`: the name after a chain of `depth` `super::` (`super::f`), every
+/// name of a `use super::{..}` group, and every identifier of a block that imports the root
+/// with a glob (`use super::*;`). The body of an inline `mod x { .. }` is one level deeper;
+/// with `test`, or in the body of a `#[cfg(test)]` inline module, the names are test uses.
+pub fn super_names(tokens: TokenStream, depth: usize, test: bool, uses: &mut SuperUses) {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let is_super = |at: usize| matches!(trees.get(at), Some(TokenTree::Ident(i)) if i == "super");
+    let mut found = HashSet::new();
+    let mut glob = false;
+    let mut at = 0;
+    while at < trees.len() {
+        if let TokenTree::Group(group) = &trees[at] {
+            let module = group.delimiter() == Delimiter::Brace
+                && at >= 2
+                && matches!(&trees[at - 2], TokenTree::Ident(kw) if kw == "mod");
+            let test = test || (module && test_module(&trees, at));
+            super_names(group.stream(), depth + usize::from(module), test, uses);
+            at += 1;
+            continue;
+        }
+        let mut supers = 0;
+        while is_super(at + 3 * supers) && is_path_sep(&trees, at + 3 * supers + 1) {
+            supers += 1;
+        }
+        if supers == 0 {
+            at += 1;
+            continue;
+        }
+        let next = at + 3 * supers;
+        if supers == depth {
+            match trees.get(next) {
+                Some(TokenTree::Ident(name)) => {
+                    found.insert(name.to_string().trim_start_matches("r#").to_string());
+                }
+                Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+                    idents(group.stream(), &mut found);
+                }
+                Some(TokenTree::Punct(star)) if star.as_char() == '*' => glob = true,
+                _ => {}
+            }
+        }
+        at = next;
+    }
+    if glob {
+        idents(tokens, &mut found);
+    }
+    let out = if test { &mut uses.test } else { &mut uses.always };
+    out.extend(found);
+}
 
 /// Every identifier token of `tokens`, at any depth.
 pub fn idents(tokens: TokenStream, out: &mut HashSet<String>) {
@@ -99,9 +209,17 @@ pub fn macro_rules_names(tokens: TokenStream) -> Vec<String> {
         .collect()
 }
 
-/// The lowercase words of an item name: split on `_`, spaces and case changes
-/// (`Shape for Engine` gives `shape`, `for`, `engine`).
+/// The words of an item name that can name a part: no keyword, no filler, three letters or
+/// more (`Shape for Engine` gives `shape`, `engine`).
 fn words(name: &str) -> Vec<String> {
+    let mut words = split_words(name);
+    words.retain(|word| valid_name(word) && !FILLER.contains(&word.as_str()));
+    words
+}
+
+/// The lowercase words of an item name: split on `_`, spaces, `::` and case changes
+/// (`Shape for Engine` gives `shape`, `for`, `engine`), without empty words.
+fn split_words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut previous_lower = false;
@@ -118,8 +236,38 @@ fn words(name: &str) -> Vec<String> {
         current.push(c.to_ascii_lowercase());
     }
     words.push(current);
-    words.retain(|word| valid_name(word));
+    words.retain(|word| !word.is_empty());
     words
+}
+
+/// A part name from the whole name of an item: the words of a fn or method
+/// (`parse_sheet`), or of the trait of a trait impl (`StructuralOps for Sheet` gives
+/// `structural_ops`), joined by `_`.
+fn item_module_name(item: &SplittableItem) -> Option<String> {
+    let name = if item.trait_impl {
+        let trait_path = item.name.split(" for ").next()?;
+        trait_path.rsplit("::").next()?.trim()
+    } else {
+        item.name.as_str()
+    };
+    let joined = split_words(name).join("_");
+    let valid = joined.starts_with(|c: char| c.is_ascii_lowercase())
+        && !KEYWORDS.contains(&joined.as_str())
+        && !FILLER.contains(&joined.as_str());
+    valid.then_some(joined)
+}
+
+/// The whole-name part names of a cluster's items, largest item first.
+fn item_names(cluster: &Cluster) -> Vec<String> {
+    let mut items: Vec<&SplittableItem> = cluster.items.iter().collect();
+    items.sort_by_key(|item| Reverse(item.line_count));
+    let mut names = Vec::new();
+    for name in items.into_iter().filter_map(item_module_name) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn valid_name(word: &str) -> bool {
@@ -152,10 +300,11 @@ fn ranked_words(cluster: &Cluster) -> Vec<String> {
 }
 
 /// A module name for each cluster, from the words of its item names. A name is never a
-/// keyword, the name of `dir`, a name of the source file a module would clash with (see
-/// [`module_clashes`]), a file or folder already in `dir`, or the name of another part. When
-/// the words of a cluster are all taken, its best word gets a number (`wrap_2`); a cluster
-/// with no word gets `part_<n>`.
+/// keyword, a filler word, the name of `dir`, a name of the source file a module would clash
+/// with (see [`module_clashes`]), a file or folder already in `dir`, or the name of another
+/// part. When the words of a cluster are all taken, it takes the whole name of its largest
+/// item (`parse_sheet`, `structural_ops`); when those are taken too, its best word gets a
+/// number (`wrap_2`); a cluster with no word gets `part_<n>`.
 pub fn part_names(clusters: &[Cluster], dir: &Path, source_clashes: &HashSet<String>) -> Vec<String> {
     let mut taken: HashSet<String> = source_clashes.clone();
     if let Some(own) = dir.file_name().and_then(|name| name.to_str()) {
@@ -173,6 +322,11 @@ pub fn part_names(clusters: &[Cluster], dir: &Path, source_clashes: &HashSet<Str
             .iter()
             .find(|word| free(word, &taken))
             .cloned()
+            .or_else(|| {
+                item_names(cluster)
+                    .into_iter()
+                    .find(|name| free(name, &taken))
+            })
             .or_else(|| {
                 let base = words
                     .iter()

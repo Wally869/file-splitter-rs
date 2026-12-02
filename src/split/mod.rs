@@ -2,6 +2,7 @@ mod cluster;
 mod emit;
 mod names;
 mod parse;
+mod relocate;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -57,8 +58,19 @@ pub fn run(file: &Path, budget: usize) -> Result<()> {
     let tokens: proc_macro2::TokenStream = source
         .parse()
         .map_err(|e| anyhow::anyhow!("Failed to tokenize {}: {e}", file.display()))?;
+    // The names its inline modules (`mod tests { use super::*; .. }`) reach through `super`.
+    let mut inner_uses = names::SuperUses::default();
+    names::super_names(tokens.clone(), 0, false, &mut inner_uses);
     names::module_clashes(tokens, &mut source_clashes);
-    let emitted = emit::emit(file, &classified, &kept, &clusters, budget, &source_clashes)?;
+    let emitted = emit::emit(
+        file,
+        &classified,
+        &kept,
+        &clusters,
+        budget,
+        &source_clashes,
+        inner_uses,
+    )?;
 
     println!(
         "\nSplit {} into {} subfiles",
