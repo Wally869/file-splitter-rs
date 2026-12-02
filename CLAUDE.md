@@ -16,10 +16,12 @@ src/
       fn_source.rs     — source text of moved functions, dedent
       impls.rs         — impl headers and members (inherent split, trait impls whole)
       inline_module.rs — inline `mod x { }` blocks
-    cluster.rs         — BM25 name similarity + agglomerative clustering, budget is a max per file
+    cluster.rs         — BM25 name similarity + agglomerative clustering, budget is a max per file,
+                         tests and helpers clustered apart
     names.rs           — part names from item words (filler words skipped, else the largest
                          item's whole name), identifiers that clash with a module, names that
-                         modules below the root reach through super:: (test code apart)
+                         modules below the root reach through super:: or crate::<path>:: (test
+                         code apart)
     relocate.rs        — paths that follow moved code: include!/include_str!/include_bytes!
                          paths, the root's `mod x;` files (#[path] file moved or path fixed)
     emit.rs            — file layout (mod.rs, crate roots, test targets), root imports and
@@ -32,7 +34,8 @@ tests/
   fixtures/            — split_crate/ (must compile after a split, with -D unused-imports;
                          tests/flow.rs is a test target, tests/shared.rs a module of suite.rs),
                          moved_crate/ (include paths, #[path] modules, existing children that
-                         use super::, a test target with mod common;, a mod.rs beside access.rs;
+                         use super:: or crate::sheet::, a test target with mod common;, a mod.rs
+                         beside access.rs with an inline tests module that has a child file;
                          its tests must pass after a split), mixed.rs
 ```
 

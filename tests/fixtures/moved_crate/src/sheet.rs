@@ -32,10 +32,32 @@ fn encode_header_footer() -> String {
     header.trim().to_string()
 }
 
+/// Its local `extra` is not the module `extra` of the root: its part needs no `use super::*;`.
 fn write_page_setup() -> u32 {
     let width = 2;
-    let height = 2;
-    width * height
+    let extra = 0;
+    width * 2 + extra
+}
+
+/// Named only by the tests of lib.rs: its re-export is `#[cfg(test)]`.
+pub(crate) fn tested_total() -> usize {
+    let first = 2;
+    let second = first * 3;
+    second
+}
+
+/// Named by wrapper.rs as `crate::sheet::crate_count()`.
+fn crate_count() -> usize {
+    let first = 1;
+    let second = first + 1;
+    second
+}
+
+/// Imported by inner.rs with `use crate::sheet::listed_count;`.
+fn listed_count() -> usize {
+    let first = 2;
+    let second = first + 1;
+    second
 }
 
 fn assign_icon_set(icons: &mut Vec<u32>, count: u32) {

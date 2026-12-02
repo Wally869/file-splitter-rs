@@ -79,6 +79,7 @@ pub(super) fn try_classify_inline_module(
         match item {
             Item::Fn(item_fn) => {
                 let parts = FnParts {
+                    attrs: &item_fn.attrs,
                     vis: &item_fn.vis,
                     defaultness: None,
                     sig: &item_fn.sig,

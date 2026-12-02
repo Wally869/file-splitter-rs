@@ -23,6 +23,7 @@ pub(super) fn classify_impl(
             impl_context: None,
             trait_impl: true,
             public: false,
+            test: false,
             root_vis: String::new(),
             vis_fix: None,
             literal_rows: source.literal_rows,
@@ -57,6 +58,7 @@ pub(super) fn classify_impl(
         match impl_item {
             ImplItem::Fn(method) => {
                 let parts = FnParts {
+                    attrs: &method.attrs,
                     vis: &method.vis,
                     defaultness: method.defaultness.as_ref(),
                     sig: &method.sig,

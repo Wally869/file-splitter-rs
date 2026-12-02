@@ -26,6 +26,12 @@ pub(super) fn moved_fn(
         impl_context,
         trait_impl: false,
         public: matches!(parts.vis, Visibility::Public(_)),
+        test: parts.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test")
+        }),
         root_vis,
         vis_fix,
         literal_rows: source.literal_rows,

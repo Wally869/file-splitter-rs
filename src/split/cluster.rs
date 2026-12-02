@@ -30,13 +30,22 @@ pub fn cluster_items(items: &[SplittableItem], budget: usize) -> Vec<Cluster> {
 
     // If everything fits in one file, just return a single cluster
     let total: usize = items.iter().map(cost).sum();
-    let budget = capacity(budget);
-    if total <= budget {
+    if total <= capacity(budget) {
         return vec![Cluster {
             items: items.to_vec(),
             total_lines: lines_of(&(0..items.len()).collect::<Vec<_>>()),
         }];
     }
+
+    // Test fns and the helpers they use go to separate parts: the helpers first.
+    if items.iter().any(|item| item.test) && items.iter().any(|item| !item.test) {
+        let (tests, helpers): (Vec<SplittableItem>, Vec<SplittableItem>) =
+            items.iter().cloned().partition(|item| item.test);
+        let mut clusters = cluster_items(&helpers, budget);
+        clusters.extend(cluster_items(&tests, budget));
+        return clusters;
+    }
+    let budget = capacity(budget);
 
     // Tokenize all function names
     let tokenized: Vec<Vec<&str>> = items.iter().map(|i| tokenize(&i.name)).collect();
@@ -335,6 +344,7 @@ mod tests {
             }),
             trait_impl: false,
             public,
+            test: false,
             root_vis: if public {
                 "pub".to_string()
             } else {
@@ -343,6 +353,36 @@ mod tests {
             vis_fix: None,
             literal_rows: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tests_and_helpers_go_to_separate_parts() {
+        // The names pair each test with its helper; the parts must not.
+        let mut items = Vec::new();
+        for (name, test) in [
+            ("parse_cell", false),
+            ("parse_cell_reads", true),
+            ("parse_row", false),
+            ("parse_row_reads", true),
+        ] {
+            let mut item = item(name, 10, false, false);
+            item.test = test;
+            items.push(item);
+        }
+
+        let clusters = cluster_items(&items, 30);
+
+        assert!(clusters.len() >= 2);
+        for cluster in &clusters {
+            let tests = cluster.items.iter().filter(|item| item.test).count();
+            assert!(
+                tests == 0 || tests == cluster.items.len(),
+                "a part mixes tests and helpers: {:?}",
+                cluster.items.iter().map(|item| &item.name).collect::<Vec<_>>()
+            );
+        }
+        // Everything that fits in one part stays together.
+        assert_eq!(cluster_items(&items, 60).len(), 1);
     }
 
     #[test]

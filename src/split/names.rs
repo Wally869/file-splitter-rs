@@ -76,13 +76,23 @@ fn test_module(trees: &[TokenTree], at: usize) -> bool {
 }
 
 /// The names that `tokens`, a module `depth` levels below the split root, reaches in that
-/// root through `super`: the name after a chain of `depth` `super::` (`super::f`), every
-/// name of a `use super::{..}` group, and every identifier of a block that imports the root
-/// with a glob (`use super::*;`). The body of an inline `mod x { .. }` is one level deeper;
-/// with `test`, or in the body of a `#[cfg(test)]` inline module, the names are test uses.
-pub fn super_names(tokens: TokenStream, depth: usize, test: bool, uses: &mut SuperUses) {
+/// root through `super` or `crate`: the name after a chain of `depth` `super::` (`super::f`)
+/// or after `crate::` and the module path of the root (`crate::sheet::f`, with
+/// `crate_path` `["sheet"]`), every name of such a `use ..::{..}` group, and every identifier
+/// of a block that imports the root with a glob (`use super::*;`). The body of an inline
+/// `mod x { .. }` is one level deeper; with `test`, or in the body of a `#[cfg(test)]` inline
+/// module, the names are test uses. `crate_path` is `None` when the root's path is unknown.
+pub fn super_names(
+    tokens: TokenStream,
+    depth: usize,
+    test: bool,
+    crate_path: Option<&[String]>,
+    uses: &mut SuperUses,
+) {
     let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    let is_super = |at: usize| matches!(trees.get(at), Some(TokenTree::Ident(i)) if i == "super");
+    let ident_at = |at: usize, word: &str| {
+        matches!(trees.get(at), Some(TokenTree::Ident(i)) if i == word)
+    };
     let mut found = HashSet::new();
     let mut glob = false;
     let mut at = 0;
@@ -92,30 +102,44 @@ pub fn super_names(tokens: TokenStream, depth: usize, test: bool, uses: &mut Sup
                 && at >= 2
                 && matches!(&trees[at - 2], TokenTree::Ident(kw) if kw == "mod");
             let test = test || (module && test_module(&trees, at));
-            super_names(group.stream(), depth + usize::from(module), test, uses);
+            super_names(group.stream(), depth + usize::from(module), test, crate_path, uses);
             at += 1;
             continue;
         }
+        // The token after the path of the root, when a path to the root starts at `at`.
         let mut supers = 0;
-        while is_super(at + 3 * supers) && is_path_sep(&trees, at + 3 * supers + 1) {
+        while ident_at(at + 3 * supers, "super") && is_path_sep(&trees, at + 3 * supers + 1) {
             supers += 1;
         }
-        if supers == 0 {
-            at += 1;
+        let after_root = if supers > 0 {
+            (supers == depth).then_some(at + 3 * supers)
+        } else if depth > 0 && ident_at(at, "crate") && is_path_sep(&trees, at + 1) {
+            crate_path.and_then(|path| {
+                let mut next = at + 3;
+                for segment in path {
+                    if !(ident_at(next, segment) && is_path_sep(&trees, next + 1)) {
+                        return None;
+                    }
+                    next += 3;
+                }
+                Some(next)
+            })
+        } else {
+            None
+        };
+        let Some(next) = after_root else {
+            at = if supers > 0 { at + 3 * supers } else { at + 1 };
             continue;
-        }
-        let next = at + 3 * supers;
-        if supers == depth {
-            match trees.get(next) {
-                Some(TokenTree::Ident(name)) => {
-                    found.insert(name.to_string().trim_start_matches("r#").to_string());
-                }
-                Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
-                    idents(group.stream(), &mut found);
-                }
-                Some(TokenTree::Punct(star)) if star.as_char() == '*' => glob = true,
-                _ => {}
+        };
+        match trees.get(next) {
+            Some(TokenTree::Ident(name)) => {
+                found.insert(name.to_string().trim_start_matches("r#").to_string());
             }
+            Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+                idents(group.stream(), &mut found);
+            }
+            Some(TokenTree::Punct(star)) if star.as_char() == '*' => glob = true,
+            _ => {}
         }
         at = next;
     }

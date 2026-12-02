@@ -58,10 +58,7 @@ pub fn run(file: &Path, budget: usize) -> Result<()> {
     let tokens: proc_macro2::TokenStream = source
         .parse()
         .map_err(|e| anyhow::anyhow!("Failed to tokenize {}: {e}", file.display()))?;
-    // The names its inline modules (`mod tests { use super::*; .. }`) reach through `super`.
-    let mut inner_uses = names::SuperUses::default();
-    names::super_names(tokens.clone(), 0, false, &mut inner_uses);
-    names::module_clashes(tokens, &mut source_clashes);
+    names::module_clashes(tokens.clone(), &mut source_clashes);
     let emitted = emit::emit(
         file,
         &classified,
@@ -69,7 +66,7 @@ pub fn run(file: &Path, budget: usize) -> Result<()> {
         &clusters,
         budget,
         &source_clashes,
-        inner_uses,
+        tokens,
     )?;
 
     println!(

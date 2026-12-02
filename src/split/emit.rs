@@ -92,6 +92,38 @@ fn layout(original_file: &Path) -> Result<(PathBuf, PathBuf, bool)> {
     Ok((module_dir, root_path, false))
 }
 
+/// The module path of `file` in its crate: `src/a/b.rs` and `src/a/b/mod.rs` give `a::b`, a
+/// crate root (`src/lib.rs`, `tests/foo.rs`, `src/bin/foo/main.rs`) gives an empty path, and
+/// a module of a test crate root beside it (`tests/shared.rs`) gives its name. `None` for
+/// any other file.
+fn crate_path(file: &Path) -> Option<Vec<String>> {
+    let rest = file.strip_prefix(crate_dir(file)?).ok()?;
+    let parts: Vec<String> = rest
+        .components()
+        .map(|part| part.as_os_str().to_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    let stem = |name: &str| name.strip_suffix(".rs").map(str::to_string);
+    match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["src", "bin", _] | ["src", "bin", _, "main.rs"] => Some(Vec::new()),
+        ["src", "bin", ..] => None,
+        ["src", "lib.rs" | "main.rs"] => Some(Vec::new()),
+        ["src", modules @ ..] => {
+            let (last, folders) = modules.split_last()?;
+            let mut path: Vec<String> = folders.iter().map(|s| s.to_string()).collect();
+            if *last != "mod.rs" {
+                path.push(stem(last)?);
+            }
+            Some(path)
+        }
+        ["tests" | "benches" | "examples", name] => {
+            let name = stem(name)?;
+            Some(if declared_beside(file, &name) { vec![name] } else { Vec::new() })
+        }
+        ["tests" | "benches" | "examples", _, "main.rs"] => Some(Vec::new()),
+        _ => None,
+    }
+}
+
 /// The `.rs` files of the crate of `file`, without the `target` and `.git` folders.
 fn crate_files(file: &Path) -> Vec<PathBuf> {
     let Some(dir) = crate_dir(file) else {
@@ -111,33 +143,155 @@ fn file_tokens(path: &Path) -> Option<TokenStream> {
     fs::read_to_string(path).ok()?.parse().ok()
 }
 
-/// The identifiers of `files`, except `file` itself.
-fn crate_idents(file: &Path, files: &[PathBuf]) -> HashSet<String> {
-    let mut found = HashSet::new();
-    for tokens in files
-        .iter()
-        .filter(|path| path.as_path() != file)
-        .filter_map(|path| file_tokens(path))
+/// The identifiers the other files of a crate name, in code that is always compiled and in
+/// test code.
+#[derive(Default)]
+struct CrateIdents {
+    always: HashSet<String>,
+    test: HashSet<String>,
+}
+
+/// The tokens start with a `#[cfg(test)]` attribute, before or among other outer attributes.
+fn cfg_test_item(tokens: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut at = 0;
+    while let (Some(TokenTree::Punct(pound)), Some(TokenTree::Group(attr))) =
+        (trees.get(at), trees.get(at + 1))
     {
-        names::idents(tokens, &mut found);
+        if pound.as_char() != '#' || attr.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        if names::is_cfg_test(&attr.stream()) {
+            return true;
+        }
+        at += 2;
+    }
+    false
+}
+
+/// The identifiers of `items`, each in `always` or, for a `#[cfg(test)]` item or with
+/// `test`, in `test`. An inline module is read item by item.
+fn item_idents(items: &[syn::Item], test: bool, out: &mut CrateIdents) {
+    for item in items {
+        let tokens = quote::ToTokens::to_token_stream(item);
+        let test = test || cfg_test_item(tokens.clone());
+        match item {
+            syn::Item::Mod(module) if module.content.is_some() => {
+                if let Some((_, inner)) = &module.content {
+                    item_idents(inner, test, out);
+                }
+            }
+            _ => names::idents(tokens, if test { &mut out.test } else { &mut out.always }),
+        }
+    }
+}
+
+/// The files and folders of the `#[cfg(test)] mod x;` modules that `files` declare: `x.rs`
+/// or `x/mod.rs` beside the declaring file or in its module folder, or the `#[path]` file,
+/// and the module folder of each.
+fn test_module_paths(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for file in files {
+        let Some(parsed) = fs::read_to_string(file)
+            .ok()
+            .and_then(|text| syn::parse_file(&text).ok())
+        else {
+            continue;
+        };
+        let (Some(dir), Some(stem)) = (file.parent(), file.file_stem()) else {
+            continue;
+        };
+        for item in &parsed.items {
+            let syn::Item::Mod(module) = item else {
+                continue;
+            };
+            let tokens = quote::ToTokens::to_token_stream(module);
+            if module.content.is_some() || !cfg_test_item(tokens) {
+                continue;
+            }
+            let name = module.ident.to_string();
+            let declared_path = module.attrs.iter().find_map(|attr| match &attr.meta {
+                syn::Meta::NameValue(pair) if pair.path.is_ident("path") => match &pair.value {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(literal),
+                        ..
+                    }) => Some(dir.join(literal.value())),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let candidates = match declared_path {
+                Some(path) => vec![path],
+                None => [dir.to_path_buf(), dir.join(stem)]
+                    .iter()
+                    .flat_map(|base| [base.join(format!("{name}.rs")), base.join(&name).join("mod.rs")])
+                    .collect(),
+            };
+            for candidate in candidates.into_iter().filter(|path| path.is_file()) {
+                if candidate.ends_with("mod.rs") {
+                    paths.extend(candidate.parent().map(Path::to_path_buf));
+                } else {
+                    paths.push(candidate.with_extension(""));
+                }
+                paths.push(candidate);
+            }
+        }
+    }
+    paths
+}
+
+/// The identifiers of the files of the crate that see the items of `file`, except `file`
+/// itself. A file of `src/` (not `src/bin/`) is in the library: the files of the other
+/// targets (`tests/`, `benches/`, `examples/`, `src/bin/`) do not count. A file of a
+/// `#[cfg(test)]` module is test code.
+fn crate_idents(file: &Path, files: &[PathBuf]) -> CrateIdents {
+    let library = crate_dir(file)
+        .map(|dir| dir.join("src"))
+        .filter(|src| file.starts_with(src) && !file.starts_with(src.join("bin")));
+    let scoped: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| {
+            library
+                .as_ref()
+                .is_none_or(|src| path.starts_with(src) && !path.starts_with(src.join("bin")))
+        })
+        .cloned()
+        .collect();
+    let test_paths = test_module_paths(&scoped);
+    let mut found = CrateIdents::default();
+    for path in scoped.iter().filter(|path| path.as_path() != file) {
+        let test = test_paths.iter().any(|test_path| path.starts_with(test_path));
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        match syn::parse_file(&text) {
+            Ok(parsed) => item_idents(&parsed.items, test, &mut found),
+            Err(_) => {
+                if let Ok(tokens) = text.parse::<TokenStream>() {
+                    names::idents(tokens, if test { &mut found.test } else { &mut found.always });
+                }
+            }
+        }
     }
     found
 }
 
-/// The names the modules below the split root reach in it through `super` (see
+/// The names the modules below a split module reach in it through `super` or `crate` (see
 /// [`names::super_names`]): the files of its out-of-line modules (`child_files`) and every
 /// other file below `module_dir`, at their module depth, except the split file itself. A file
-/// in the module folder of a `#[cfg(test)]` child is test code.
+/// in the module folder of a `#[cfg(test)]` child is test code. `crate_path` is the module
+/// path of the split module.
 fn descendant_uses(
     original_file: &Path,
     module_dir: &Path,
     child_files: &[ChildFile],
     files: &[PathBuf],
+    crate_path: Option<&[String]>,
     uses: &mut SuperUses,
 ) {
     for child in child_files {
         if let Some(tokens) = file_tokens(&child.path) {
-            names::super_names(tokens, 1, child.test, uses);
+            names::super_names(tokens, 1, child.test, crate_path, uses);
         }
     }
     // The folder of a child's own modules: `x/` for `x.rs` and for `x/mod.rs`.
@@ -160,13 +314,13 @@ fn descendant_uses(
             child.test && module_folder(child).is_some_and(|folder| path.starts_with(folder))
         });
         if let Some(tokens) = file_tokens(path) {
-            names::super_names(tokens, depth, test, uses);
+            names::super_names(tokens, depth, test, crate_path, uses);
         }
     }
 }
 
 /// Emit the split files. See [`layout`] for where they go; a moved source file is deleted.
-/// `inner_uses` are the names the inline modules of the source reach in it through `super`.
+/// `source` is the token stream of the split file.
 pub fn emit(
     original_file: &Path,
     classified: &ClassifiedFile,
@@ -174,14 +328,19 @@ pub fn emit(
     clusters: &[Cluster],
     budget: usize,
     source_idents: &HashSet<String>,
-    inner_uses: SuperUses,
+    source: TokenStream,
 ) -> Result<Emitted> {
     let (module_dir, root_path, keep_original) = layout(original_file)?;
     let files = crate_files(original_file);
     let context = NameContext {
         source_idents,
         crate_idents: crate_idents(original_file, &files),
+        crate_path: crate_path(original_file),
+        files,
+        original_file,
     };
+    let files = &context.files;
+    let crate_path = context.crate_path.as_deref();
 
     let root_move = RootMove {
         original: original_file,
@@ -193,13 +352,17 @@ pub fn emit(
         .iter()
         .map(|item| item.source_text.clone())
         .collect();
-    let modules = relocate::root_modules(&root_move, &mod_items, &files)?;
-    let mut outside = inner_uses;
+    let modules = relocate::root_modules(&root_move, &mod_items, files)?;
+    // The inline modules of the source (`mod tests { use super::*; .. }`), then the files
+    // below the root.
+    let mut outside = SuperUses::default();
+    names::super_names(source, 0, false, crate_path, &mut outside);
     descendant_uses(
         original_file,
         &module_dir,
         &modules.child_files,
-        &files,
+        files,
+        crate_path,
         &mut outside,
     );
 
@@ -319,7 +482,12 @@ struct NameContext<'a> {
     /// The names of the split file that a part module would clash with.
     source_idents: &'a HashSet<String>,
     /// The identifiers of the other files of its crate.
-    crate_idents: HashSet<String>,
+    crate_idents: CrateIdents,
+    /// The module path of the split file in its crate, when known.
+    crate_path: Option<Vec<String>>,
+    /// The `.rs` files of its crate.
+    files: Vec<PathBuf>,
+    original_file: &'a Path,
 }
 
 /// Plan an inline module (e.g. `#[cfg(test)] mod tests { ... }`) as a subdirectory with its
@@ -346,6 +514,27 @@ fn plan_inline_module(
     );
     let tail: Vec<String> = inline_mod.epilogue.iter().cloned().collect();
     let root_path = mod_dir.join("mod.rs");
+
+    // The modules below the inline module: its own inline modules, and the files of its
+    // `mod x;` modules, which are already in its folder.
+    let crate_path = context.crate_path.as_ref().map(|path| {
+        let mut path = path.clone();
+        path.push(inline_mod.name.clone());
+        path
+    });
+    let mut outside = SuperUses::default();
+    if let Ok(tokens) = head.join("\n").parse::<TokenStream>() {
+        names::super_names(tokens, 0, false, crate_path.as_deref(), &mut outside);
+    }
+    descendant_uses(
+        context.original_file,
+        &mod_dir,
+        &[],
+        &context.files,
+        crate_path.as_deref(),
+        &mut outside,
+    );
+
     let names = plan_module(
         &mod_dir,
         root_path,
@@ -354,7 +543,7 @@ fn plan_inline_module(
         &tail,
         context,
         Some(outer_head),
-        &SuperUses::default(),
+        &outside,
         planned,
     )?;
 
@@ -499,9 +688,14 @@ fn super_glob(body: &str, own_text: &str, parent_text: &str, part_mods: &[String
     for root in ["std", "core", "alloc", "crate", "self", "super", "Self"] {
         declared.remove(root);
     }
+    // A local of the part (`let count = ..`) is not the parent's `count`, unless the part also
+    // calls it or uses it as a path or macro.
+    let bindings = local_bindings(body);
+    let called = called_names(body);
     let names_parent = used_names(body, true).iter().any(|name| {
         parent_names.contains(name)
             && (!NOT_FROM_PARENT.contains(&name.as_str()) || declared.contains(name))
+            && (!bindings.contains(name) || called.contains(name))
     });
     let glob = Regex::new(r"(?m)^\s*(pub(\([^)]*\))?\s+)?use\s[^;]*\*")
         .expect("a valid regex")
@@ -511,9 +705,7 @@ fn super_glob(body: &str, own_text: &str, parent_text: &str, part_mods: &[String
     let trait_scope = Regex::new(r"(?m)^\s*(pub(\([^)]*\))?\s+)?(use|trait|unsafe\s+trait)\s")
         .expect("a valid regex")
         .is_match(parent_text);
-    let method_call = Regex::new(r"\.\s*[A-Za-z_][A-Za-z0-9_]*\s*(::\s*<[^>]*>\s*)?\(")
-        .expect("a valid regex")
-        .is_match(body);
+    let method_call = calls_method(body);
     if names_parent {
         "use super::*;\n\n"
     } else if glob || (trait_scope && method_call) {
@@ -565,19 +757,90 @@ fn used_names(text: &str, roots: bool) -> HashSet<String> {
     out
 }
 
+/// The lowercase names `text` binds as locals: `let`, `for`, `match` and `if let` patterns,
+/// fn and closure parameters. A pattern name in uppercase may be a const or a unit struct of
+/// the parent, so it does not count. Empty when `text` does not parse.
+fn local_bindings(text: &str) -> HashSet<String> {
+    struct Bindings(HashSet<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Bindings {
+        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+            let name = pat.ident.to_string();
+            if name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                self.0.insert(name);
+            }
+            syn::visit::visit_pat_ident(self, pat);
+        }
+    }
+    let mut bindings = Bindings(HashSet::new());
+    if let Ok(file) = syn::parse_file(text) {
+        syn::visit::Visit::visit_file(&mut bindings, &file);
+    }
+    bindings.0
+}
+
+/// `text` has a method call (`.name(` or `.name::<T>(`) in its tokens, not in its comments
+/// or literals. Text that does not tokenize counts as a call.
+fn calls_method(text: &str) -> bool {
+    fn walk(tokens: TokenStream) -> bool {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        trees.iter().enumerate().any(|(at, tree)| match tree {
+            TokenTree::Group(group) => walk(group.stream()),
+            TokenTree::Punct(dot) if dot.as_char() == '.' => {
+                let range = at > 0 && matches!(&trees[at - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                let method = matches!(trees.get(at + 1), Some(TokenTree::Ident(_)));
+                let call = match trees.get(at + 2) {
+                    Some(TokenTree::Group(group)) => group.delimiter() == Delimiter::Parenthesis,
+                    _ => is_path_sep(&trees, at + 2),
+                };
+                !range && method && call
+            }
+            _ => false,
+        })
+    }
+    text.parse::<TokenStream>().map_or(true, walk)
+}
+
+/// The names `text` calls (`name(`), uses as a path root (`name::`) or as a macro (`name!`).
+fn called_names(text: &str) -> HashSet<String> {
+    fn walk(tokens: TokenStream, out: &mut HashSet<String>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for (at, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(group) => walk(group.stream(), out),
+                TokenTree::Ident(ident) => {
+                    let called = match trees.get(at + 1) {
+                        Some(TokenTree::Group(group)) => group.delimiter() == Delimiter::Parenthesis,
+                        Some(TokenTree::Punct(p)) => p.as_char() == '!' || is_path_sep(&trees, at + 1),
+                        _ => false,
+                    };
+                    if called {
+                        out.insert(ident.to_string().trim_start_matches("r#").to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    if let Ok(tokens) = text.parse::<TokenStream>() {
+        walk(tokens, &mut out);
+    }
+    out
+}
+
 /// The root's `use` lines for moved free functions. A `pub` item keeps its visibility as a
 /// re-export. A `pub(crate)`, `pub(super)` or `pub(in ..)` item is re-exported only when
-/// another file of the crate names it; else it is handled as a private item. A private item
-/// is imported when the root, another part or a module below the root (`outside`, through
-/// `super`) names it, so they reach it through `use super::*;` or `super::`; the import is
-/// `#[cfg(test)]` when only test modules below the root name it. No import is written that
-/// nothing uses.
+/// code of another file of the crate names it, or with `#[cfg(test)]` when only test code
+/// does; else it is handled as a private item. A private item is imported when the root,
+/// another part or a module below the root (`outside`, through `super` or `crate`) names it,
+/// so they reach it through `use super::*;` or a path; the import is `#[cfg(test)]` when only
+/// test modules below the root name it. No import is written that nothing uses.
 fn part_imports(
     head_text: &str,
     clusters: &[Cluster],
     parts: &[String],
     names: &[String],
-    crate_idents: &HashSet<String>,
+    crate_idents: &CrateIdents,
     outside: &SuperUses,
 ) -> Vec<String> {
     let head_names = used_names(head_text, false);
@@ -590,11 +853,19 @@ fn part_imports(
             .filter(|item| item.impl_context.is_none() && !item.trait_impl)
         {
             let name = &item.name;
-            let used_in_crate = item.root_vis == "pub" || crate_idents.contains(name);
-            if !item.root_vis.is_empty() && used_in_crate {
+            let restricted = !item.root_vis.is_empty();
+            let used_in_crate = item.root_vis == "pub" || crate_idents.always.contains(name);
+            if restricted && used_in_crate {
                 imports.push(format!("{} use {part}::{name};", item.root_vis));
                 continue;
             }
+            // Test code of another file names it: the import keeps its visibility.
+            let crate_test = restricted && crate_idents.test.contains(name);
+            let vis = if crate_test {
+                format!("{} ", item.root_vis)
+            } else {
+                String::new()
+            };
             let named_outside = head_names.contains(name)
                 || outside.always.contains(name)
                 || part_names
@@ -602,9 +873,9 @@ fn part_imports(
                     .enumerate()
                     .any(|(j, used)| j != i && used.contains(name));
             if named_outside {
-                imports.push(format!("use {part}::{name};"));
-            } else if outside.test.contains(name) {
-                imports.push(format!("#[cfg(test)]\nuse {part}::{name};"));
+                imports.push(format!("{vis}use {part}::{name};"));
+            } else if crate_test || outside.test.contains(name) {
+                imports.push(format!("#[cfg(test)]\n{vis}use {part}::{name};"));
             }
         }
     }

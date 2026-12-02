@@ -23,6 +23,8 @@ pub struct SplittableItem {
     pub trait_impl: bool,
     /// Declared `pub` (not restricted)
     pub public: bool,
+    /// A test fn: `#[test]` or an attribute whose last segment is `test` (`#[tokio::test]`)
+    pub test: bool,
     /// The visibility as written in the source module, empty when private
     pub root_vis: String,
     /// The edit that keeps a private item reachable once it moves into a part
@@ -94,6 +96,7 @@ pub struct ClassifiedFile {
 
 /// The parts of a fn declaration that decide its visibility edit.
 struct FnParts<'a> {
+    attrs: &'a [syn::Attribute],
     vis: &'a Visibility,
     defaultness: Option<&'a syn::token::Default>,
     sig: &'a syn::Signature,
@@ -132,6 +135,7 @@ pub fn classify_items(file: &syn::File, source: &str) -> Result<ClassifiedFile> 
         match item {
             Item::Fn(item_fn) => {
                 let parts = FnParts {
+                    attrs: &item_fn.attrs,
                     vis: &item_fn.vis,
                     defaultness: None,
                     sig: &item_fn.sig,

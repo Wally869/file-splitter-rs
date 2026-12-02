@@ -89,15 +89,66 @@ fn moved_items_stay_reachable_from_modules_below_the_root() {
     let copy = split_moved("reach");
     let root = read(&copy.path().join("src").join("sheet").join("mod.rs"));
 
-    // `super::assign_icon_set` and `use super::{module_source, run_proc}` of the existing
-    // child wrapper.rs, `super::super::deep_count` of its child inner.rs.
-    for name in ["assign_icon_set", "module_source", "run_proc", "deep_count"] {
+    // `super::assign_icon_set`, `use super::{module_source, run_proc}` and
+    // `crate::sheet::crate_count()` of the existing child wrapper.rs;
+    // `super::super::deep_count` and `use crate::sheet::listed_count;` of its child inner.rs.
+    for name in [
+        "assign_icon_set",
+        "module_source",
+        "run_proc",
+        "deep_count",
+        "crate_count",
+        "listed_count",
+    ] {
         assert_import(&root, name, false);
     }
     // Named only by test modules: the `#[path]` rules_tests and the inline tests.
     for name in ["encode_header_footer", "write_page_setup", "rule_count"] {
         assert_import(&root, name, true);
     }
+    // A `pub(crate)` fn that only the tests of lib.rs name.
+    let rows: Vec<&str> = root.lines().collect();
+    let at = rows
+        .iter()
+        .position(|row| row.starts_with("pub(crate) use ") && row.ends_with("::tested_total;"))
+        .unwrap_or_else(|| panic!("no pub(crate) re-export of tested_total:\n{root}"));
+    assert_eq!(rows[at - 1], "#[cfg(test)]", "tested_total re-export not gated:\n{root}");
+}
+
+#[test]
+fn inline_module_children_and_helpers() {
+    let copy = split_moved("inline_children");
+    let tests = copy.path().join("src").join("book").join("tests");
+
+    // `super::expected_total()` of the child checks.rs of the inline tests module.
+    assert_eq!(
+        read(&tests.join("checks.rs")),
+        read(&moved_fixture().join("src/book/tests/checks.rs")),
+        "the existing checks.rs changed"
+    );
+    assert_import(&read(&tests.join("mod.rs")), "expected_total", false);
+    // The helper and the tests are in different parts.
+    let helper = read(&tests.join("expected.rs"));
+    assert!(helper.contains("fn expected_total") && !helper.contains("#[test]"));
+    let keep = read(&tests.join("keep.rs"));
+    assert!(keep.contains("fn shift_and_keep") && !keep.contains("fn expected_total"));
+}
+
+#[test]
+fn a_local_named_like_a_parent_item_needs_no_glob() {
+    let copy = split_moved("local");
+    let sheet = copy.path().join("src").join("sheet");
+
+    let files = read_all(&rust_files(&sheet, &["mod.rs"]));
+    let (path, part) = files
+        .iter()
+        .find(|(_, text)| text.contains("fn write_page_setup"))
+        .expect("a part holds write_page_setup");
+    assert!(
+        !part.lines().any(|row| row.trim_start().starts_with("use super::*;")),
+        "{} imports its parent for its local `extra` only:\n{part}",
+        path.display()
+    );
 }
 
 #[test]
@@ -131,7 +182,10 @@ fn split_refuses_an_inline_module_folder_beside_its_file() {
 
     let output = split_output(&book.join("mod.rs"));
     assert!(!output.status.success(), "the split ran beside an existing tests.rs");
-    assert!(!book.join("tests").exists(), "the split wrote tests/ beside tests.rs");
+    assert!(
+        !book.join("tests").join("mod.rs").exists(),
+        "the split wrote tests/mod.rs beside tests.rs"
+    );
     assert_eq!(
         read(&book.join("mod.rs")),
         read(&moved_fixture().join("src").join("book").join("mod.rs")),
@@ -167,9 +221,10 @@ fn moved_fixture_compiles_and_its_tests_pass() {
         "the split moved fixture fails:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // The 4 unit tests (rules_tests, the inline tests of sheet and book) and the runner test.
+    // The 5 unit tests (rules_tests, the inline tests of sheet, book and lib) and the runner
+    // test.
     assert!(
-        stdout.contains("4 passed") && stdout.contains("1 passed"),
+        stdout.contains("5 passed") && stdout.contains("1 passed"),
         "not every test of the fixture ran:\n{stdout}"
     );
 }

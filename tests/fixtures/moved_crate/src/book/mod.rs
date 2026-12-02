@@ -22,8 +22,17 @@ fn cell_width() -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// Its file is `tests/checks.rs`, a child of this inline module.
+    mod checks;
+
     #[test]
-    fn shift_and_keep() { assert_eq!(super::book_total(), 8); }
+    fn shift_and_keep() { assert_eq!(super::book_total(), expected_total()); }
     #[test]
-    fn grow_and_keep() { assert!(super::book_total() > 1); }
+    fn grow_and_keep() { assert!(checks::check_total()); }
+
+    /// A helper: it goes to a part of its own, not with the tests.
+    fn expected_total() -> usize {
+        let total = 8;
+        total
+    }
 }
